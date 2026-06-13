@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG_FILE="$ROOT_DIR/config/default.conf"
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+fi
+
+DEFAULT_MODE="${DEFAULT_MODE:-hq}"
+PRESET="${PRESET:-medium}"
+COMPACT_CRF="${COMPACT_CRF:-24}"
+HQ_VIDEO_BITRATE="${HQ_VIDEO_BITRATE:-5000}"
+AUDIO_BITRATE="${AUDIO_BITRATE:-128}"
+OUTPUT_SUFFIX="${OUTPUT_SUFFIX:-.optimized}"
+
+MODE="$DEFAULT_MODE"
+INPUT=""
+OUTPUT=""
+QUIET="0"
+SILENT_PROGRESS="0"
+VERIFY_QUALITY="0"
+SUMMARY_FORMAT="text"
+TMP_DIR=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  reduce-video --input <file> [--output <file>] [--mode hq|compact|copy] [--quiet] [--silent-progress] [--verify-quality] [--summary text|json]
+
+Options:
+  --input     Source mp4/mov/m4v file
+  --output    Output file path
+  --mode      hq | compact | copy
+  --quiet     Only print final summary
+  --silent-progress
+             Hide ffmpeg live progress and only print final result
+  --verify-quality
+             Compare source/output video streams and emit PSNR + SSIM
+  --summary   text | json
+  --help      Show help
+EOF
+}
+
+log() {
+  if [[ "$QUIET" != "1" && "$SUMMARY_FORMAT" == "text" ]]; then
+    printf '%s\n' "$1"
+  fi
+}
+
+fail() {
+  printf '[error] %s\n' "$1" >&2
+  exit 1
+}
+
+require_bin() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing dependency: $1"
+}
+
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+
+trap cleanup EXIT
+
+to_mib() {
+  python3 - "$1" <<'PY'
+import sys
+value = int(sys.argv[1])
+print(f"{value / 1024 / 1024:.2f}")
+PY
+}
+
+basename_no_ext() {
+  local file="$1"
+  local name
+  name="$(basename "$file")"
+  printf '%s\n' "${name%.*}"
+}
+
+ext_name() {
+  local file="$1"
+  printf '%s\n' "${file##*.}"
+}
+
+probe_format_field() {
+  local input="$1"
+  local selector="$2"
+  ffprobe -v error \
+    -show_entries "format=${selector}" \
+    -of default=noprint_wrappers=1:nokey=1 \
+    "$input"
+}
+
+probe_stream_field() {
+  local input="$1"
+  local stream="$2"
+  local selector="$3"
+  ffprobe -v error \
+    -select_streams "$stream" \
+    -show_entries "stream=${selector}" \
+    -of default=noprint_wrappers=1:nokey=1 \
+    "$input"
+}
+
+probeable_input() {
+  local input="$1"
+  ffprobe -v error \
+    -show_entries format=duration \
+    -of default=noprint_wrappers=1:nokey=1 \
+    "$input" >/dev/null 2>&1
+}
+
+quality_metric() {
+  local source="$1"
+  local target="$2"
+  local metric="$3"
+  local log_file="$TMP_DIR/${metric}.log"
+
+  case "$metric" in
+    psnr)
+      ffmpeg -hide_banner -loglevel info \
+        -i "$source" \
+        -i "$target" \
+        -lavfi "[0:v]settb=AVTB,setpts=PTS-STARTPTS[src];[1:v]settb=AVTB,setpts=PTS-STARTPTS[dst];[src][dst]psnr" \
+        -an \
+        -f null - \
+        >"$log_file" 2>&1
+      sed -n 's/.*average:\([0-9.]*\).*/\1/p' "$log_file" | tail -1
+      ;;
+    ssim)
+      ffmpeg -hide_banner -loglevel info \
+        -i "$source" \
+        -i "$target" \
+        -lavfi "[0:v]settb=AVTB,setpts=PTS-STARTPTS[src];[1:v]settb=AVTB,setpts=PTS-STARTPTS[dst];[src][dst]ssim" \
+        -an \
+        -f null - \
+        >"$log_file" 2>&1
+      sed -n 's/.*All:\([0-9.]*\) (.*/\1/p' "$log_file" | tail -1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+print_summary() {
+  local input="$1"
+  local output="$2"
+  local source_size="$3"
+  local target_size="$4"
+  local duration="$5"
+  local source_video_codec="$6"
+  local source_audio_codec="$7"
+  local source_width="$8"
+  local source_height="$9"
+  local target_video_codec="${10}"
+  local target_audio_codec="${11}"
+  local target_width="${12}"
+  local target_height="${13}"
+  local saved_mib="${14}"
+  local kept_ratio_percent="${15}"
+  local reduced_percent="${16}"
+  local psnr="${17}"
+  local ssim="${18}"
+
+  if [[ "$SUMMARY_FORMAT" == "json" ]]; then
+    python3 - "$input" "$output" "$MODE" "$source_size" "$target_size" "$duration" \
+      "$source_video_codec" "$source_audio_codec" "$source_width" "$source_height" \
+      "$target_video_codec" "$target_audio_codec" "$target_width" "$target_height" \
+      "$saved_mib" "$kept_ratio_percent" "$reduced_percent" "$psnr" "$ssim" <<'PY'
+import json
+import sys
+
+(
+    input_path,
+    output_path,
+    mode,
+    source_size,
+    target_size,
+    duration,
+    source_video_codec,
+    source_audio_codec,
+    source_width,
+    source_height,
+    target_video_codec,
+    target_audio_codec,
+    target_width,
+    target_height,
+    saved_mib,
+    kept_ratio_percent,
+    reduced_percent,
+    psnr,
+    ssim,
+) = sys.argv[1:]
+
+def maybe_float(value):
+    if value in ("", "n/a"):
+        return None
+    return float(value)
+
+result = {
+    "status": "ok",
+    "mode": mode,
+    "input": input_path,
+    "output": output_path,
+    "source_size_bytes": int(source_size),
+    "target_size_bytes": int(target_size),
+    "saved_mib": float(saved_mib),
+    "kept_ratio_percent": float(kept_ratio_percent),
+    "reduced_percent": float(reduced_percent),
+    "duration_seconds": maybe_float(duration),
+    "source": {
+        "video_codec": source_video_codec or None,
+        "audio_codec": source_audio_codec or None,
+        "width": int(source_width) if source_width else None,
+        "height": int(source_height) if source_height else None,
+    },
+    "target": {
+        "video_codec": target_video_codec or None,
+        "audio_codec": target_audio_codec or None,
+        "width": int(target_width) if target_width else None,
+        "height": int(target_height) if target_height else None,
+    },
+    "quality": {
+        "psnr": maybe_float(psnr),
+        "ssim": maybe_float(ssim),
+    },
+}
+
+print(json.dumps(result, ensure_ascii=False))
+PY
+    return
+  fi
+
+  printf '[done] target=%s MiB saved=%s MiB kept=%s%% reduced=%s%% file=%s' \
+    "$(to_mib "$target_size")" \
+    "$saved_mib" \
+    "$kept_ratio_percent" \
+    "$reduced_percent" \
+    "$output"
+
+  if [[ "$psnr" != "n/a" || "$ssim" != "n/a" ]]; then
+    printf ' quality(psnr=%s,ssim=%s)' "$psnr" "$ssim"
+  fi
+
+  printf '\n'
+}
+
+default_output_path() {
+  local input="$1"
+  local dir base ext
+  dir="$(dirname "$input")"
+  base="$(basename_no_ext "$input")"
+  ext="$(ext_name "$input")"
+  printf '%s/%s%s.%s\n' "$dir" "$base" "$OUTPUT_SUFFIX" "$ext"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --input)
+      INPUT="${2:-}"
+      shift 2
+      ;;
+    --output)
+      OUTPUT="${2:-}"
+      shift 2
+      ;;
+    --mode)
+      MODE="${2:-}"
+      shift 2
+      ;;
+    --quiet)
+      QUIET="1"
+      shift
+      ;;
+    --silent-progress)
+      SILENT_PROGRESS="1"
+      shift
+      ;;
+    --verify-quality)
+      VERIFY_QUALITY="1"
+      shift
+      ;;
+    --summary)
+      SUMMARY_FORMAT="${2:-}"
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+done
+
+require_bin ffmpeg
+require_bin ffprobe
+require_bin python3
+
+[[ -n "$INPUT" ]] || {
+  usage
+  exit 1
+}
+
+[[ -f "$INPUT" ]] || fail "input file not found: $INPUT"
+probeable_input "$INPUT" || fail "input file is not probeable: $INPUT"
+
+case "$MODE" in
+  hq|compact|copy) ;;
+  *)
+    fail "unsupported mode: $MODE"
+    ;;
+esac
+
+case "$SUMMARY_FORMAT" in
+  text|json) ;;
+  *)
+    fail "unsupported summary format: $SUMMARY_FORMAT"
+    ;;
+esac
+
+if [[ -z "$OUTPUT" ]]; then
+  OUTPUT="$(default_output_path "$INPUT")"
+fi
+
+if [[ "$INPUT" == "$OUTPUT" ]]; then
+  fail "output must be different from input"
+fi
+
+TMP_DIR="$(mktemp -d)"
+SOURCE_SIZE="$(stat -f '%z' "$INPUT")"
+SOURCE_SIZE_MIB="$(to_mib "$SOURCE_SIZE")"
+DURATION="$(probe_format_field "$INPUT" 'duration' | head -1 | xargs)"
+SOURCE_VIDEO_CODEC="$(probe_stream_field "$INPUT" 'v:0' 'codec_name' | head -1 | xargs)"
+SOURCE_AUDIO_CODEC="$(probe_stream_field "$INPUT" 'a:0' 'codec_name' | head -1 | xargs || true)"
+SOURCE_WIDTH="$(probe_stream_field "$INPUT" 'v:0' 'width' | head -1 | xargs)"
+SOURCE_HEIGHT="$(probe_stream_field "$INPUT" 'v:0' 'height' | head -1 | xargs)"
+
+log "[scan] $(basename "$INPUT")"
+log "[info] source=${SOURCE_SIZE_MIB} MiB duration=${DURATION}s video=${SOURCE_VIDEO_CODEC:-unknown} audio=${SOURCE_AUDIO_CODEC:-none} size=${SOURCE_WIDTH}x${SOURCE_HEIGHT}"
+log "[run ] mode=${MODE} output=$(basename "$OUTPUT")"
+
+COMMON_ARGS=(-y -hide_banner -loglevel error)
+
+if [[ "$SILENT_PROGRESS" != "1" ]]; then
+  COMMON_ARGS+=(-stats)
+fi
+
+COMMON_ARGS+=(-i "$INPUT" -movflags +faststart)
+
+case "$MODE" in
+  copy)
+    ffmpeg "${COMMON_ARGS[@]}" \
+      -c copy \
+      "$OUTPUT"
+    ;;
+  hq)
+    ffmpeg "${COMMON_ARGS[@]}" \
+      -c:v libx264 \
+      -b:v "${HQ_VIDEO_BITRATE}k" \
+      -maxrate "${HQ_VIDEO_BITRATE}k" \
+      -bufsize "$((HQ_VIDEO_BITRATE * 2))k" \
+      -preset "$PRESET" \
+      -pix_fmt yuv420p \
+      -c:a aac \
+      -b:a "${AUDIO_BITRATE}k" \
+      "$OUTPUT"
+    ;;
+  compact)
+    ffmpeg "${COMMON_ARGS[@]}" \
+      -c:v libx264 \
+      -preset "$PRESET" \
+      -crf "$COMPACT_CRF" \
+      -pix_fmt yuv420p \
+      -c:a aac \
+      -b:a "${AUDIO_BITRATE}k" \
+      "$OUTPUT"
+    ;;
+esac
+
+TARGET_SIZE="$(stat -f '%z' "$OUTPUT")"
+TARGET_VIDEO_CODEC="$(probe_stream_field "$OUTPUT" 'v:0' 'codec_name' | head -1 | xargs)"
+TARGET_AUDIO_CODEC="$(probe_stream_field "$OUTPUT" 'a:0' 'codec_name' | head -1 | xargs || true)"
+TARGET_WIDTH="$(probe_stream_field "$OUTPUT" 'v:0' 'width' | head -1 | xargs)"
+TARGET_HEIGHT="$(probe_stream_field "$OUTPUT" 'v:0' 'height' | head -1 | xargs)"
+
+python3 - "$SOURCE_SIZE" "$TARGET_SIZE" <<'PY' > /tmp/osh_reduce_video_size_summary.txt
+import sys
+source = int(sys.argv[1])
+target = int(sys.argv[2])
+saved = source - target
+kept = (target / source) * 100 if source else 0
+reduced = ((source - target) / source) * 100 if source else 0
+print(f"{saved / 1024 / 1024:.2f}")
+print(f"{kept:.2f}")
+print(f"{reduced:.2f}")
+PY
+
+SAVED_MIB="$(sed -n '1p' /tmp/osh_reduce_video_size_summary.txt)"
+KEPT_RATIO_PERCENT="$(sed -n '2p' /tmp/osh_reduce_video_size_summary.txt)"
+REDUCED_PERCENT="$(sed -n '3p' /tmp/osh_reduce_video_size_summary.txt)"
+
+PSNR_VALUE="n/a"
+SSIM_VALUE="n/a"
+
+if [[ "$VERIFY_QUALITY" == "1" ]]; then
+  if [[ "$MODE" == "copy" ]]; then
+    PSNR_VALUE="inf"
+    SSIM_VALUE="1.000000"
+  else
+    PSNR_VALUE="$(quality_metric "$INPUT" "$OUTPUT" psnr)"
+    SSIM_VALUE="$(quality_metric "$INPUT" "$OUTPUT" ssim)"
+  fi
+fi
+
+print_summary \
+  "$INPUT" \
+  "$OUTPUT" \
+  "$SOURCE_SIZE" \
+  "$TARGET_SIZE" \
+  "$DURATION" \
+  "$SOURCE_VIDEO_CODEC" \
+  "$SOURCE_AUDIO_CODEC" \
+  "$SOURCE_WIDTH" \
+  "$SOURCE_HEIGHT" \
+  "$TARGET_VIDEO_CODEC" \
+  "$TARGET_AUDIO_CODEC" \
+  "$TARGET_WIDTH" \
+  "$TARGET_HEIGHT" \
+  "$SAVED_MIB" \
+  "$KEPT_RATIO_PERCENT" \
+  "$REDUCED_PERCENT" \
+  "$PSNR_VALUE" \
+  "$SSIM_VALUE"
